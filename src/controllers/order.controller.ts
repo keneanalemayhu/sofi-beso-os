@@ -1,265 +1,181 @@
 // src/controllers/order.controller.ts
+//
+// An order is done the moment it is placed (the ticket is printed). The
+// only change afterwards is voiding. Errors thrown here are turned into
+// safe JSON responses by errorHandler (src/errors.ts).
 
 import { Request, Response } from "express";
-import { pool } from "../db";
 import type { Server as IOServer } from "socket.io";
-
-type OrderItemInput = {
-  menu_item_id: string;
-  quantity: number;
-  comment?: string | null;
-};
+import { pool } from "../db";
+import { HttpError } from "../errors";
+import { printOrderReceipt } from "../services/print.service";
+import * as orders from "../services/orders.service";
+import { param } from "../utils/http";
+import {
+  parseCreateOrder,
+  parseVoidReason,
+  requireDay,
+  requireUuid,
+} from "../validation";
 
 function getIO(req: Request): IOServer | undefined {
   return req.app.locals.io as IOServer | undefined;
 }
 
+function emit(req: Request, event: string, payload: unknown) {
+  try {
+    getIO(req)?.emit(event, payload);
+  } catch (err) {
+    console.error(`socket emit "${event}" failed:`, err);
+  }
+}
+
+function branchOf(req: Request): string {
+  if (!req.branchId) throw new HttpError(428, "BRANCH_NOT_RESOLVED");
+  return req.branchId;
+}
+
 export async function createOrder(req: Request, res: Response) {
-  const { waiter_id, created_by, items } = req.body as {
-    waiter_id?: string | null;
-    created_by: string;
-    items: OrderItemInput[];
-  };
+  const input = parseCreateOrder(req.body);
+  if (req.deviceId) input.device_id = req.deviceId;
 
-  if (!created_by || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: "Invalid order data" });
-  }
+  const { order, items, duplicate } = await orders.createOrder(
+    pool,
+    branchOf(req),
+    input,
+  );
 
-  for (const it of items) {
-    if (!it?.menu_item_id || typeof it.quantity !== "number" || it.quantity <= 0) {
-      return res.status(400).json({ error: "Invalid order items" });
-    }
-  }
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-
-    // Fetch all prices in one query + require active items
-    const ids = [...new Set(items.map((i) => i.menu_item_id))];
-    const menuRes = await client.query(
-      `SELECT id, price
-       FROM menu_items
-       WHERE id = ANY($1::uuid[])
-       AND is_active = TRUE`,
-      [ids]
-    );
-
-    const priceMap = new Map<string, number>();
-    for (const row of menuRes.rows) priceMap.set(row.id, Number(row.price));
-
-    if (priceMap.size !== ids.length) {
-      throw new Error("One or more menu items are invalid or inactive");
-    }
-
-    const orderResult = await client.query(
-      `INSERT INTO orders (waiter_id, created_by)
-       VALUES ($1, $2)
-       RETURNING *`,
-      [waiter_id || null, created_by]
-    );
-
-    const order = orderResult.rows[0];
-    let total = 0;
-
-    for (const item of items) {
-      const price = priceMap.get(item.menu_item_id)!;
-      total += price * item.quantity;
-
-      await client.query(
-        `INSERT INTO order_items
-         (order_id, menu_item_id, quantity, price_at_time, comment)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [order.id, item.menu_item_id, item.quantity, price, item.comment || null]
-      );
-    }
-
-    await client.query(`UPDATE orders SET total_amount = $1 WHERE id = $2`, [
-      total,
-      order.id,
-    ]);
-
-    await client.query("COMMIT");
-
-    getIO(req)?.emit("new_order", { orderId: order.id });
-    res.json({ success: true, orderId: order.id, total });
-  } catch (err) {
-    await client.query("ROLLBACK");
-    console.error(err);
-    res.status(500).json({ error: "Failed to create order" });
-  } finally {
-    client.release();
-  }
-}
-
-export async function getActiveOrders(_: Request, res: Response) {
-  try {
-    const result = await pool.query(`
-      SELECT * FROM orders
-      WHERE status = 'pending'
-      ORDER BY created_at ASC
-    `);
-
-    res.json(result.rows);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Failed to fetch orders" });
-  }
-}
-
-export async function getActiveOrdersWithItems(_: Request, res: Response) {
-  try {
-    const ordersResult = await pool.query(`
-      SELECT *
-      FROM orders
-      WHERE status = 'pending'
-      ORDER BY created_at ASC
-    `);
-
-    const orders = ordersResult.rows;
-
-    if (orders.length === 0) {
-      return res.json([]);
-    }
-
-    const orderIds = orders.map((o) => o.id);
-
-    const itemsResult = await pool.query(
-      `SELECT
-         oi.*,
-         m.name
-       FROM order_items oi
-       JOIN menu_items m ON oi.menu_item_id = m.id
-       WHERE oi.order_id = ANY($1::uuid[])
-       ORDER BY oi.created_at ASC`,
-      [orderIds]
-    );
-
-    const itemsByOrderId = new Map<string, any[]>();
-
-    for (const item of itemsResult.rows) {
-      if (!itemsByOrderId.has(item.order_id)) {
-        itemsByOrderId.set(item.order_id, []);
-      }
-      itemsByOrderId.get(item.order_id)!.push(item);
-    }
-
-    const payload = orders.map((order) => ({
+  // The whole order goes out, so screens can add it without refetching.
+  if (!duplicate) {
+    emit(req, "new_order", {
+      orderId: order.id,
+      serving_mode: order.serving_mode,
       order,
-      items: itemsByOrderId.get(order.id) || [],
-    }));
-
-    res.json(payload);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Failed to fetch active orders" });
+      items,
+    });
   }
+
+  res.json({
+    success: true,
+    orderId: order.id,
+    total: Number(order.total_amount),
+    serving_mode: order.serving_mode,
+    duplicate,
+    order,
+    items,
+  });
+}
+
+/** GET /orders — today's orders for this branch, oldest first, no items. */
+export async function getActiveOrders(req: Request, res: Response) {
+  res.json(
+    await orders.listTodayOrders(pool, branchOf(req), { newestFirst: false }),
+  );
+}
+
+/** GET /orders/active-with-items — today's orders with items, newest first. */
+export async function getActiveOrdersWithItems(req: Request, res: Response) {
+  res.json(await orders.listTodayOrdersWithItems(pool, branchOf(req)));
+}
+
+/** GET /orders/with-items — same as active-with-items (kept for old screens). */
+export async function getOrdersWithItems(req: Request, res: Response) {
+  res.json(await orders.listTodayOrdersWithItems(pool, branchOf(req)));
+}
+
+/**
+ * GET /orders/completed-by-day?day=YYYY-MM-DD&includeVoided=true
+ * Completed orders of that day, or only the voided ones when includeVoided
+ * is "true" (what the history screen's "show voided" toggle expects).
+ */
+export async function getCompletedOrdersByDay(req: Request, res: Response) {
+  if (!req.query.day) throw new HttpError(400, "day query param is required");
+  const day = requireDay(req.query.day, "day");
+  const voidedOnly = req.query.includeVoided === "true";
+  res.json(await orders.listOrdersByDay(pool, branchOf(req), day, voidedOnly));
 }
 
 export async function getOrderById(req: Request, res: Response) {
-  try {
-    const order = await pool.query(`SELECT * FROM orders WHERE id = $1`, [
-      req.params.id,
-    ]);
-
-    if (!order.rows.length) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-
-    const items = await pool.query(
-      `SELECT oi.*, m.name
-       FROM order_items oi
-       JOIN menu_items m ON oi.menu_item_id = m.id
-       WHERE oi.order_id = $1`,
-      [req.params.id]
-    );
-
-    res.json({ order: order.rows[0], items: items.rows });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Failed to fetch order" });
-  }
+  res.json(await orders.getOrderWithItems(pool, param(req.params.id)));
 }
 
+/**
+ * PATCH /orders/:id/status
+ *   { "status": "voided", "voided_by": "<user id>", "void_reason": "..." }
+ *
+ * "completed" (or the old "pending") is accepted as a no-op on an order
+ * that is not voided. A voided order cannot be changed back.
+ */
 export async function updateOrderStatus(req: Request, res: Response) {
-  const { status, voided_by, void_reason } = req.body as {
-    status?: string;
-    voided_by?: string;
-    void_reason?: string;
-  };
-  const allowed = ["pending", "completed", "voided"];
+  const id = param(req.params.id);
+  const branchId = branchOf(req);
+  const body = (req.body ?? {}) as Record<string, unknown>;
 
-  if (!status || !allowed.includes(status)) {
-    return res.status(400).json({ error: "Invalid status" });
+  if (body.status === "completed" || body.status === "pending") {
+    const { order } = await orders.getOrderWithItems(pool, id);
+    if (order.branch_id !== branchId) throw new HttpError(404, "Order not found");
+    if (order.status === "voided") {
+      throw new HttpError(409, "Voided orders cannot be changed");
+    }
+    return res.json({ success: true, order });
   }
 
-  if (status === "voided" && !voided_by) {
-    return res.status(400).json({ error: "voided_by is required when voiding an order" });
+  if (body.status !== "voided") throw new HttpError(400, "Invalid status");
+
+  if (!body.voided_by) {
+    throw new HttpError(400, "voided_by is required when voiding an order");
   }
+  const voidedBy = requireUuid(body.voided_by, "voided_by");
+  const reason = parseVoidReason(body.void_reason);
 
+  const { order, items } = await orders.voidOrder(
+    pool,
+    branchId,
+    id,
+    voidedBy,
+    reason,
+  );
 
+  emit(req, "order_status_update", {
+    orderId: order.id,
+    status: order.status,
+    voided_by: order.voided_by,
+    void_reason: order.void_reason,
+    order,
+    items,
+  });
 
-  try {
-    const existing = await pool.query(
-      `SELECT id, status FROM orders WHERE id = $1`,
-      [req.params.id]
+  res.json({ success: true, order });
+}
+
+export async function printOrderById(req: Request, res: Response) {
+  const { order, items } = await orders.getOrderWithItems(
+    pool,
+    param(req.params.id),
+  );
+
+  await printOrderReceipt({
+    orderId: order.id,
+    waiterName: order.waiter_name,
+    servingMode: order.serving_mode as string,
+    total: Number(order.total_amount),
+    items: items as unknown as Parameters<typeof printOrderReceipt>[0]["items"],
+  });
+
+  res.json({ success: true });
+}
+
+/** GET /orders/by-range?from=YYYY-MM-DD&to=YYYY-MM-DD (admin, all branches). */
+export async function getOrdersByRange(req: Request, res: Response) {
+  if (!req.query.from || !req.query.to) {
+    throw new HttpError(
+      400,
+      "from and to query params are required (YYYY-MM-DD)",
     );
-
-    if (!existing.rows.length) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-
-    if (existing.rows[0].status === "completed" && status !== "completed") {
-      return res.status(400).json({ error: "Completed orders cannot be changed" });
-    }
-
-    if (existing.rows[0].status === "voided" && status !== "voided") {
-      return res.status(400).json({ error: "Voided orders cannot be changed" });
-    }
-
-    const completedAt = status === "completed" ? new Date() : null;
-    const voidedAt = status === "voided" ? new Date() : null;
-    const voidedBy = status === "voided" ? voided_by : null;
-    const voidReason = status === "voided" ? (void_reason?.trim() || null) : null;
-
-    const result = await pool.query(
-      `
-    UPDATE orders
-    SET status = $1,
-        completed_at = $2,
-        voided_at = $3,
-        voided_by = $4,
-        void_reason = $5
-    WHERE id = $6
-    RETURNING *
-    `,
-      [status, completedAt, voidedAt, voidedBy, voidReason, req.params.id]
-    );
-
-    if (result.rowCount === 0) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-
-    try {
-      getIO(req)?.emit("order_status_update", {
-        orderId: req.params.id,
-        status,
-        voided_by: status === "voided" ? voided_by : null,
-        void_reason: status === "voided" ? (void_reason?.trim() || null) : null,
-      });
-    } catch (socketErr) {
-      console.error("socket emit error:", socketErr);
-    }
-
-    return res.json({
-      success: true,
-      order: result.rows[0],
-    });
-  } catch (err) {
-    console.error("updateOrderStatus error:", err);
-    return res.status(500).json({
-      error: "Status update failed",
-      details: err instanceof Error ? err.message : "Unknown error",
-    });
   }
+  const from = requireDay(req.query.from, "from");
+  const to = requireDay(req.query.to, "to");
+  if (from > to) throw new HttpError(400, "from must be before to");
+
+  res.json(await orders.listOrdersByRange(pool, from, to));
 }
