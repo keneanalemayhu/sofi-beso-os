@@ -1,0 +1,10 @@
+node_modules
+dist
+build-test
+.git
+.env
+.env.*
+!.env.example
+deploy/backups
+printer-env
+*.log
