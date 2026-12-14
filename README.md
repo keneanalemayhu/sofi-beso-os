@@ -144,3 +144,26 @@ TEST_DATABASE_URL=postgres://user:pass@localhost:5432/sofi_beso_test npm test
 ```
 
 Without `TEST_DATABASE_URL`, only the tests that don't need a database run.
+
+## Docker (Coolify)
+
+`Dockerfile` builds the API on port 4000; settings come from the
+environment, as in `.env.example`. Every start runs pending migrations
+(`deploy/migrate.sh`, the same rules as `deploy/update.sh`) before the
+server; `MIGRATE_ON_START=false` skips that.
+
+The migrations bring an existing database up to date but can't build one
+from nothing (`007_imperial_menu.sql` expects the `imperial` branch, which
+was added by hand). So a new database starts as a restore of the live one:
+
+```bash
+pg_dump --no-owner -d sofi_beso > sofi_beso.sql   # on the current server
+psql -d <new database> -f sofi_beso.sql           # into the new one
+```
+
+An empty database stops the container with that message. The dump carries
+`schema_migrations`, so only newer migrations run.
+
+Printing goes to the USB receipt printer on the machine itself, so it only
+works on the shop's own server: build with `--build-arg WITH_PRINTER=true`
+and give the container the printer (`/dev/bus/usb`, running as root).

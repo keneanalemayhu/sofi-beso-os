@@ -64,8 +64,9 @@ migrate() {
     echo "Applying $f"
     # Skip psql-only lines (pg_dump's \restrict) and record the file in the
     # same session, so only a file that ran without error is recorded.
+    # public.: pg_dump files (000_baseline.sql) empty the search_path.
     grep -v '^\\' "$f" | psql -Xq -v ON_ERROR_STOP=1 -f - \
-      -c "INSERT INTO schema_migrations (name) VALUES ('$(basename "$f")')"
+      -c "INSERT INTO public.schema_migrations (name) VALUES ('$(basename "$f")')"
   done
 }
 
