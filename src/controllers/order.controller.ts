@@ -10,9 +10,11 @@ import { pool } from "../db";
 import { HttpError } from "../errors";
 import { printOrderReceipt } from "../services/print.service";
 import * as orders from "../services/orders.service";
+import { createPaperBatch } from "../services/paper.service";
 import { param } from "../utils/http";
 import {
   parseCreateOrder,
+  parsePaperBatch,
   parseVoidReason,
   requireDay,
   requireUuid,
@@ -64,6 +66,21 @@ export async function createOrder(req: Request, res: Response) {
     order,
     items,
   });
+}
+
+/**
+ * POST /orders/paper — paper tickets typed in after an outage, all dated on
+ * `day`. Saved together or not at all. No socket event: these are not new
+ * orders for the kitchen or the cashier's live list.
+ */
+export async function createPaperOrders(req: Request, res: Response) {
+  const input = parsePaperBatch(req.body);
+  // The device id makes a retried submit return the tickets already saved
+  // instead of saving them twice.
+  input.device_id = req.deviceId || `paper:${input.created_by}`;
+
+  const result = await createPaperBatch(pool, branchOf(req), input);
+  res.json({ success: true, ...result });
 }
 
 /** GET /orders — today's orders for this branch, oldest first, no items. */

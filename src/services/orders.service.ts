@@ -101,11 +101,23 @@ async function withItems(
  * Retrying with the same (device_id, local_id) returns the order that was
  * already saved instead of adding its items a second time.
  */
+export type PlaceOptions = {
+  /**
+   * Back-dates the order (paper tickets typed in later): a UTC timestamp,
+   * in place of now. Defaults to now.
+   */
+  at?: string;
+  /** Where the order came from. Defaults to 'pos'. */
+  source?: "pos" | "paper";
+};
+
 export async function createOrder(
   db: Queryable,
   branchId: string,
   input: CreateOrderInput,
+  opts: PlaceOptions = {},
 ): Promise<OrderWithItems & { duplicate: boolean }> {
+  const at = `COALESCE($10::timestamp, ${NOW_UTC})`;
   const result = await db.query<OrderRow>(
     `WITH input AS (
        SELECT t.menu_item_id, t.quantity, t.comment, t.line_no::int AS line_no
@@ -121,10 +133,10 @@ export async function createOrder(
      new_order AS (
        INSERT INTO orders
          (waiter_id, created_by, serving_mode, device_id, local_id, branch_id,
-          status, total_amount, created_at, completed_at, updated_at)
+          status, total_amount, created_at, completed_at, updated_at, source)
        SELECT $1, $2, $3, $4, $5, $6,
               'completed', COALESCE(SUM(p.price * p.quantity), 0),
-              ${NOW_UTC}, ${NOW_UTC}, ${NOW_UTC}
+              ${at}, ${at}, ${NOW_UTC}, $11
        FROM priced p
        -- every item must be on this branch's menu, and the waiter must
        -- belong to this branch; otherwise nothing is inserted
@@ -139,7 +151,7 @@ export async function createOrder(
      new_items AS (
        INSERT INTO order_items
          (order_id, menu_item_id, quantity, price_at_time, comment, line_no, created_at)
-       SELECT o.id, p.menu_item_id, p.quantity, p.price, p.comment, p.line_no, ${NOW_UTC}
+       SELECT o.id, p.menu_item_id, p.quantity, p.price, p.comment, p.line_no, ${at}
        FROM new_order o CROSS JOIN priced p
      )
      SELECT o.*, w.name AS waiter_name
@@ -155,6 +167,8 @@ export async function createOrder(
       input.items.map((i) => i.menu_item_id),
       input.items.map((i) => i.quantity),
       input.items.map((i) => i.comment),
+      opts.at ?? null,
+      opts.source ?? "pos",
     ],
   );
 

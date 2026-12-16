@@ -157,3 +157,66 @@ export function parseVoidReason(value: unknown): string | null {
   }
   return reason || null;
 }
+
+export const MAX_PAPER_TICKETS = 1000;
+
+export type PaperTicketInput = {
+  local_id: string;
+  waiter_id: string | null;
+  items: OrderItemInput[];
+};
+
+export type PaperBatchInput = {
+  day: string;
+  created_by: string;
+  device_id: string | null;
+  tickets: PaperTicketInput[];
+};
+
+/**
+ * POST /orders/paper: a day's paper tickets. Each ticket is checked with
+ * the same rules as a live order; an error names the ticket.
+ */
+export function parsePaperBatch(body: unknown): PaperBatchInput {
+  const b = (body ?? {}) as Record<string, unknown>;
+
+  const day = requireDay(b.day, "day");
+  const created_by = requireUuid(b.created_by, "created_by");
+
+  if (!Array.isArray(b.tickets) || b.tickets.length === 0) {
+    throw new HttpError(400, "Add at least one ticket");
+  }
+  if (b.tickets.length > MAX_PAPER_TICKETS) {
+    throw new HttpError(400, `At most ${MAX_PAPER_TICKETS} tickets at a time`);
+  }
+
+  const seen = new Set<string>();
+  const tickets = b.tickets.map((raw, i): PaperTicketInput => {
+    const t = (raw ?? {}) as Record<string, unknown>;
+    try {
+      const order = parseCreateOrder({
+        created_by,
+        waiter_id: t.waiter_id,
+        local_id: t.local_id,
+        items: t.items,
+      });
+      if (!order.local_id) throw new HttpError(400, "local_id is required");
+      if (seen.has(order.local_id)) {
+        throw new HttpError(400, "local_id is used twice");
+      }
+      seen.add(order.local_id);
+      return {
+        local_id: order.local_id,
+        waiter_id: order.waiter_id,
+        items: order.items,
+      };
+    } catch (err) {
+      if (err instanceof HttpError) {
+        throw new HttpError(400, `Ticket ${i + 1}: ${err.message}`);
+      }
+      throw err;
+    }
+  });
+
+  return { day, created_by, device_id: null, tickets };
+}
