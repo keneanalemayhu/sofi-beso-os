@@ -3,6 +3,9 @@
 import { Request, Response } from "express";
 import { pool } from "../db";
 
+// Archived items (kept only so past orders show their names) don't count,
+// and a category holding nothing but archived items is left out, so the
+// admin lists what is actually on the menu. A new, empty category still shows.
 export async function getCategories(_: Request, res: Response) {
   try {
     const result = await pool.query(`
@@ -10,10 +13,12 @@ export async function getCategories(_: Request, res: Response) {
         c.id,
         c.name,
         c.created_at,
-        COUNT(m.id)::int AS item_count
+        (COUNT(m.id) FILTER (WHERE m.archived_at IS NULL))::int AS item_count
       FROM categories c
       LEFT JOIN menu_items m ON m.category_id = c.id
       GROUP BY c.id
+      HAVING COUNT(m.id) = 0
+          OR COUNT(m.id) FILTER (WHERE m.archived_at IS NULL) > 0
       ORDER BY c.name
     `);
     res.json(result.rows);
